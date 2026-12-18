@@ -1,0 +1,28 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: rsetq
+      POSTGRES_PASSWORD: rsetq_dev_password
+      POSTGRES_DB: rsetq
+    ports:
+      - "5432:5432"
+    volumes:
+      - rsetq_pgdata:/var/lib/postgresql/data
+
+  backend:
+    build: ./backend
+    environment:
+      APP_ENV: development
+      DATABASE_URL: postgresql+psycopg://rsetq:rsetq_dev_password@db:5432/rsetq
+      CORS_ORIGINS: http://localhost:5173
+    ports:
+      - "8000:8000"
+    depends_on:
+      - db
+    volumes:
+      - rsetq_docs:/app/storage/encrypted_docs
+
+volumes:
+  rsetq_pgdata:
+  rsetq_docs:
