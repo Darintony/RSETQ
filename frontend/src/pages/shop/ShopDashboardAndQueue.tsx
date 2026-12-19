@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -34,6 +34,9 @@ export const ShopDashboardPage: React.FC = () => {
   const { toast } = useToast();
 
   const [orders, setOrders] = useState<Order[]>([]);
+  const [ordersByShopId, setOrdersByShopId] = useState<Record<string, Order[]>>({});
+  const [ordersLoading, setOrdersLoading] = useState(true);
+  const [ordersError, setOrdersError] = useState('');
   const [printers, setPrinters] = useState<Printer[]>([]);
   const [batches, setBatches] = useState<Batch[]>([]);
   const [analytics, setAnalytics] = useState<any>(null);
@@ -42,24 +45,45 @@ export const ShopDashboardPage: React.FC = () => {
   const [pinOrder, setPinOrder] = useState<Order | null>(null);
   const [releasePin, setReleasePin] = useState('');
   const [previewDocId, setPreviewDocId] = useState<string | null>(null);
+  const latestLoadId = useRef(0);
 
-  const loadAll = async () => {
-    if (!shopId) return;
-    const [oRes, pRes, bRes, aRes] = await Promise.all([
-      api.get<{ orders: Order[] }>(`/shops/${shopId}/orders`),
-      api.get<{ printers: Printer[] }>(`/shops/${shopId}/printers`),
-      api.get<{ batches: Batch[] }>('/batches'),
-      api.get<any>(`/shops/${shopId}/analytics?days=1`),
-    ]);
-    setOrders(oRes.orders);
-    setPrinters(pRes.printers);
-    setBatches(bRes.batches.filter((b) => b.shop_id === shopId));
-    setAnalytics(aRes);
+  const loadAll = async (showLoading = false) => {
+    if (!shopId || shops.length === 0) return;
+    const loadId = ++latestLoadId.current;
+    if (showLoading) setOrdersLoading(true);
+    try {
+      const [shopOrderResults, pRes, bRes, aRes] = await Promise.all([
+        Promise.all(
+          shops.map((shop) => api.get<{ orders: Order[] }>(`/shops/${shop.id}/orders`)),
+        ),
+        api.get<{ printers: Printer[] }>(`/shops/${shopId}/printers`),
+        api.get<{ batches: Batch[] }>('/batches'),
+        api.get<any>(`/shops/${shopId}/analytics?days=1`),
+      ]);
+      if (loadId !== latestLoadId.current) return;
+      const shopOrders = Object.fromEntries(
+        shops.map((shop, index) => [shop.id, shopOrderResults[index].orders]),
+      );
+      setOrdersByShopId(shopOrders);
+      setOrders(shopOrders[shopId] || []);
+      setPrinters(pRes.printers);
+      setBatches(bRes.batches.filter((b) => b.shop_id === shopId));
+      setAnalytics(aRes);
+      setOrdersError('');
+    } catch (err) {
+      if (loadId !== latestLoadId.current) return;
+      setOrdersError(err instanceof Error ? err.message : 'Could not load shop orders.');
+    } finally {
+      if (loadId === latestLoadId.current && showLoading) setOrdersLoading(false);
+    }
   };
 
   useEffect(() => {
-    if (!shopId) return;
-    void loadAll();
+    if (!shopId || shops.length === 0) return;
+    setOrders([]);
+    setOrdersByShopId({});
+    setOrdersError('');
+    void loadAll(true);
     const ws = new WebSocket(createWebSocketUrl(`shop:${shopId}`));
     ws.onmessage = () => void loadAll();
     const poll = setInterval(() => void loadAll(), 10000);
@@ -67,7 +91,7 @@ export const ShopDashboardPage: React.FC = () => {
       ws.close();
       clearInterval(poll);
     };
-  }, [shopId]);
+  }, [shopId, shops]);
 
   const handleAccept = async (orderId: string) => {
     try {
@@ -129,6 +153,13 @@ export const ShopDashboardPage: React.FC = () => {
   const queued = orders.filter((o) => o.status === 'queued');
   const ready = orders.filter((o) => o.status === 'ready');
   const collected = orders.filter((o) => o.status === 'collected');
+  const pendingInOtherShops = shops
+    .filter((shop) => shop.id !== shopId)
+    .map((shop) => ({
+      shop,
+      count: (ordersByShopId[shop.id] || []).filter((order) => order.status === 'submitted').length,
+    }))
+    .filter(({ count }) => count > 0);
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
@@ -203,15 +234,37 @@ export const ShopDashboardPage: React.FC = () => {
         <Card className="lg:col-span-7 p-5 space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="font-bold text-slate-900">Incoming Orders ({submitted.length})</h2>
-            <Link to="/shop/queue" className="text-xs font-semibold text-blue-600 hover:underline">
-              Open Unified Queue →
-            </Link>
+            <div className="flex items-center gap-3">
+              <Button
+                size="sm"
+                variant="outline"
+                loading={ordersLoading}
+                onClick={() => void loadAll(true)}
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> Refresh
+              </Button>
+              <Link to="/shop/queue" className="text-xs font-semibold text-blue-600 hover:underline">
+                Open Unified Queue →
+              </Link>
+            </div>
           </div>
-          {submitted.length === 0 ? (
+          {ordersError ? (
+            <EmptyState
+              icon={<AlertTriangle className="w-6 h-6" />}
+              title="Could not load shop orders"
+              description={`${ordersError} Try refreshing the dashboard.`}
+            />
+          ) : ordersLoading && orders.length === 0 ? (
+            <SkeletonBlock className="h-24" />
+          ) : submitted.length === 0 ? (
             <EmptyState
               icon={<CheckCircle2 className="w-6 h-6" />}
-              title="No pending approvals"
-              description="All incoming online and QR walk-in orders have been reviewed."
+              title={`No pending approvals at ${shops.find((shop) => shop.id === shopId)?.name || 'this shop'}`}
+              description={
+                pendingInOtherShops.length > 0
+                  ? 'There are orders awaiting review at other shops you manage:'
+                  : 'There are currently no submitted orders awaiting review at this shop.'
+              }
             />
           ) : (
             <div className="space-y-3">
@@ -249,6 +302,23 @@ export const ShopDashboardPage: React.FC = () => {
                   </div>
                 </div>
               ))}
+            </div>
+          )}
+          {!ordersError && pendingInOtherShops.length > 0 && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-3">
+              <p className="text-xs font-semibold text-amber-900">Pending orders at other shops</p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {pendingInOtherShops.map(({ shop, count }) => (
+                  <Button
+                    key={shop.id}
+                    size="sm"
+                    variant="outline"
+                    onClick={() => selectShop(shop.id)}
+                  >
+                    {shop.name} ({count})
+                  </Button>
+                ))}
+              </div>
             </div>
           )}
         </Card>
